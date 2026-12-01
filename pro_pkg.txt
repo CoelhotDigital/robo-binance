@@ -136,12 +136,21 @@ def _manage(self):
         self.ev("aviso", "saída por tempo: %s" % str(e)[:100])
 
 
+def _not_crypto(b):
+    """Exclui ações tokenizadas (NVDAB, SOXLB...), stablecoins/derivados e wrapped."""
+    if b in ("WBTC", "WBETH", "BNSOL", "BFUSD", "XUSD", "AEUR", "PAXG", "XAUT"):
+        return True
+    if "USD" in b or b.startswith("EUR"):
+        return True
+    return len(b) >= 4 and b.endswith("B") and b not in ("ORDIB",)
+
+
 def _universe(ex, cfg, tickers=None):
     rows = _ORIG["universe"](ex, cfg, tickers)
     name, p = prof()
     if not p:
         return rows
-    return [r for r in rows if r["qv"] >= p["min_qv"]]
+    return [r for r in rows if r["qv"] >= p["min_qv"] and not _not_crypto(r.get("base") or r["sym"].split("/")[0])]
 
 
 def apply_profile(name):
