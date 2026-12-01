@@ -359,7 +359,7 @@ function drawForm(){
  var z=document.getElementById('cz');
  var sty=[['scalp','Scalp (minutos)'],['day','Day trade (horas)'],['swing','Swing trade (dias)']].map(function(x){return '<button data-st="'+x[0]+'" class="'+(F.style===x[0]?'a':'')+'">'+x[1]+'</button>'}).join('');
  var tfs=[1,3,5,15,30,60,120,240].map(function(m){return '<option value="'+m+'"'+(F.tf==m?' selected':'')+'>'+m+' min'+(m>=60?' ('+(m/60)+'h)':'')+'</option>'}).join('');
- var chips=coins.length?coins.map(function(c){return '<span data-c="'+c.base+'" class="'+(sel[c.base]?'a':'')+'">'+c.base+'</span>'}).join(''):'<span>carregando as 100 maiores moedas…</span>';
+ var chips=coins.length?coins.map(function(c){return '<span data-c="'+c.base+'" class="'+((F.all||sel[c.base])?'a':'')+'">'+c.base+'</span>'}).join(''):'<span>carregando as 100 maiores moedas…</span>';
  var n=Object.keys(sel).filter(function(k){return sel[k]}).length;
  z.innerHTML='<h4>Monte o seu robô</h4><div class="sty">'+sty+'</div><div class="cg">'+
  '<label>Tempo de cada vela<select id="fTf">'+tfs+'</select></label>'+
@@ -367,9 +367,9 @@ function drawForm(){
  '<label>Lucro alvo (%)<input id="fTp" type="number" min="0.4" max="50" step="0.1" value="'+F.tp+'"></label>'+
  '<label>Stop de perda (%)<input id="fSl" type="number" min="0.2" max="25" step="0.1" value="'+F.sl+'"></label>'+
  '<label>Tempo máximo na posição (min)<input id="fHo" type="number" min="5" max="20160" step="5" value="'+F.hold+'"></label></div>'+
- '<label><input id="fAll" type="checkbox"'+(F.all?' checked':'')+'> Todas as 100 maiores (o robô escolhe as melhores)</label>'+
- '<div class="cn" id="cn">'+(F.all?'Desmarque para escolher só algumas moedas.':n+' moeda(s) escolhida(s). Toque para marcar ou desmarcar.')+'</div>'+
- (F.all?'':'<div class="cl" id="cl">'+chips+'</div>')+
+ '<h4 style="margin:6px 0 0">Moedas que o robô pode operar</h4><label><input id="fAll" type="checkbox"'+(F.all?' checked':'')+'> Todas as 100 maiores (o robô escolhe as melhores)</label>'+
+ '<div class="cn" id="cn">'+(F.all?'Todas as 100 estão marcadas. Toque numa moeda para escolher só as que você quer.':n+' moeda(s) escolhida(s). Toque para marcar ou desmarcar.')+'</div>'+
+ '<div class="cl" id="cl">'+chips+'</div>'+
  '<label style="margin:8px 0"><input id="fRg" type="checkbox"'+(F.regime?' checked':'')+'> Só operar quando o BTC está forte (recomendado)</label>'+
  '<div class="cn" id="cw"></div><button class="cb" id="cgo">Aplicar e retreinar o cérebro</button>';
  warn();
@@ -385,7 +385,7 @@ function loadCoins(){fetch('/api/coins',{cache:'no-store'}).then(function(r){ret
 var cz=document.getElementById('cz');
 cz.onclick=function(e){var b=e.target.closest('[data-st]');
  if(b){readF();var d=DEF[b.getAttribute('data-st')];F.style=b.getAttribute('data-st');F.tf=d.tf;F.tp=d.tp;F.sl=d.sl;F.hold=d.hold;drawForm();return}
- var c=e.target.closest('[data-c]');if(c){var k=c.getAttribute('data-c');sel[k]=!sel[k];c.classList.toggle('a',!!sel[k]);var n=Object.keys(sel).filter(function(x){return sel[x]}).length;document.getElementById('cn').textContent=n+' moeda(s) escolhida(s). Toque para marcar ou desmarcar.';return}
+ var c=e.target.closest('[data-c]');if(c){var k=c.getAttribute('data-c');if(F.all){readF();F.all=false;sel={};sel[k]=true;drawForm();return}sel[k]=!sel[k];c.classList.toggle('a',!!sel[k]);var n=Object.keys(sel).filter(function(x){return sel[x]}).length;document.getElementById('cn').textContent=n+' moeda(s) escolhida(s). Toque para marcar ou desmarcar.';return}
  if(e.target.id==='cgo'){readF();var list=F.all?[]:Object.keys(sel).filter(function(x){return sel[x]});
   if(!F.all&&!list.length){toast&&toast('Escolha ao menos uma moeda ou marque "Todas".');return}
   act('/api/profile',{profile:'custom',custom:{style:F.style,tf:F.tf,max_open:F.max_open,tp:F.tp,sl:F.sl,hold:F.hold,regime:F.regime,coins:list}},'Estilo personalizado aplicado. O cérebro está retreinando.').then(load)}};
