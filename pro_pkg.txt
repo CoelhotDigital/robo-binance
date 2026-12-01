@@ -40,8 +40,65 @@ def prof_name():
         return "off"
 
 
+TF_MIN = {"1m": 1, "3m": 3, "5m": 5, "15m": 15, "30m": 30, "1h": 60, "2h": 120, "4h": 240}
+STYLE_DEF = {
+    "scalp": {"tf": 5, "tp": 0.8, "sl": 0.5, "hold": 180},
+    "day": {"tf": 15, "tp": 2.0, "sl": 1.0, "hold": 720},
+    "swing": {"tf": 240, "tp": 6.0, "sl": 3.0, "hold": 4320},
+}
+
+
+def _num(v, lo, hi, d):
+    try:
+        v = float(v)
+    except Exception:
+        return d
+    return max(lo, min(hi, v))
+
+
+def clean_custom(cu):
+    """Valida o que o usuário escolheu (nunca confia no navegador)."""
+    cu = cu or {}
+    style = cu.get("style") if cu.get("style") in STYLE_DEF else "day"
+    d = STYLE_DEF[style]
+    tfm = int(_num(cu.get("tf"), 1, 240, d["tf"]))
+    tf = next((k for k, v in TF_MIN.items() if v == tfm), None)
+    if not tf:
+        tfm = d["tf"]
+        tf = next(k for k, v in TF_MIN.items() if v == tfm)
+    coins = []
+    for x in (cu.get("coins") or [])[:100]:
+        x = str(x).upper().strip()
+        if x.isalnum() and len(x) <= 15 and x not in coins:
+            coins.append(x)
+    return {"style": style, "tf": tf, "tfm": TF_MIN[tf], "coins": coins,
+            "max_open": int(_num(cu.get("max_open"), 1, 20, 3)),
+            "tp": round(_num(cu.get("tp"), 0.4, 50, d["tp"]), 2),
+            "sl": round(_num(cu.get("sl"), 0.2, 25, d["sl"]), 2),
+            "hold": int(_num(cu.get("hold"), 5, 20160, d["hold"])),
+            "regime": bool(cu.get("regime", True))}
+
+
+def custom_p(cu):
+    c = clean_custom(cu)
+    return {
+        "label": "Personalizado (%s, %s)" % ({"scalp": "Scalp", "day": "Day trade", "swing": "Swing trade"}[c["style"]], c["tf"]),
+        "cfg": {"timeframe": c["tf"], "top_n": 100, "max_open": c["max_open"], "trailing": False,
+                "whitelist": c["coins"], "blacklist": []},
+        "tstop": max(2, round(c["hold"] / c["tfm"])), "min_atr": c["tp"] / 100 / 4, "max_atr": c["tp"] / 100 * 2.5,
+        "min_qv": 5e6, "sig": "scalp" if c["style"] == "scalp" else "pro", "regime": c["regime"],
+        "tp": c["tp"], "sl": c["sl"], "custom": c,
+    }
+
+
 def prof():
-    n = prof_name()
+    try:
+        d = B.kv_get(PKEY) or {}
+    except Exception:
+        d = {}
+    n = d.get("profile", "off")
+    if n == "custom":
+        return (n, custom_p(d.get("custom")))
     return (n, PROFILES.get(n))
 
 
@@ -51,7 +108,7 @@ def sig_series(df, p, name):
     e9, e21, e50 = (c.ewm(span=s, adjust=False).mean() for s in (9, 21, 50))
     atrp = df["atr"] / c
     base = (df["atr"] > 0) & atrp.between(p["min_atr"], p["max_atr"])
-    if name == "pro":  # pullback na tendência de alta
+    if p.get("sig", name) == "pro":  # pullback na tendência de alta
         s = ((e9 > e21) & (e21 > e50) & (c > e21) & (lo <= e21 * 1.0015) & df["rsi"].between(40, 62)
              & (df["vr"] >= 0.9) & (c > o))
     else:  # scalp: momentum com rompimento
@@ -80,7 +137,7 @@ def _analyze(df, c):
         return a
     try:
         s = bool(sig_series(df, p, name).iloc[-2])
-        regime_ok = REG["ok"] is not False  # se não deu para medir, não bloqueia
+        regime_ok = (REG["ok"] is not False) or not p.get("regime", True)  # se não deu para medir, não bloqueia
         why = "estratégia"
         row = X.feat_frame(df).iloc[-2]
         bp = None
@@ -111,7 +168,7 @@ def _cands(df):
 
 def _scan(self, t0):
     name, p = prof()
-    if p:
+    if p and p.get("regime", True):
         update_regime(self.ex, self.c["timeframe"])
         if REG["ok"] is False:
             self.ev("info", "BTC abaixo da média de 50: mercado fraco, o robô só observa (sem novas entradas).")
@@ -145,6 +202,36 @@ def _not_crypto(b):
     return len(b) >= 4 and b.endswith("B") and b not in ("ORDIB",)
 
 
+def _enter(self, sym, a, price):
+    name, p = prof()
+    if p and p.get("tp") and a.get("atr", 0) > 0 and price > 0:
+        c = self.c
+        old = (c["atr_stop"], c["atr_target"])
+        try:
+            c["atr_stop"] = p["sl"] / 100 * price / a["atr"]  # stop e alvo em % escolhidos pelo usuário
+            c["atr_target"] = p["tp"] / 100 * price / a["atr"]
+            return _ORIG["enter"](self, sym, a, price)
+        finally:
+            c["atr_stop"], c["atr_target"] = old
+    return _ORIG["enter"](self, sym, a, price)
+
+
+COINS = {"t": 0, "rows": []}
+
+
+def refresh_coins():
+    try:
+        cfg = B.load_cfg()
+        ex = B.build_exchange(B.data_mode(cfg["mode"]), cfg, False)
+        c = dict(cfg)
+        c.update(whitelist=[], blacklist=[], top_n=160)
+        rows = [r for r in _ORIG["universe"](ex, c) if not _not_crypto(r.get("base") or r["sym"].split("/")[0])][:100]
+        COINS.update(t=time.time(), rows=[{"base": r.get("base") or r["sym"].split("/")[0], "qv": r["qv"], "chg": r.get("chg")} for r in rows])
+    except Exception:
+        traceback.print_exc()
+        COINS["t"] = time.time() - 240
+
+
 def _universe(ex, cfg, tickers=None):
     rows = _ORIG["universe"](ex, cfg, tickers)
     name, p = prof()
@@ -153,26 +240,36 @@ def _universe(ex, cfg, tickers=None):
     return [r for r in rows if r["qv"] >= p["min_qv"] and not _not_crypto(r.get("base") or r["sym"].split("/")[0])]
 
 
-def apply_profile(name):
+def apply_profile(name, custom=None):
     cfg = B.load_cfg()
-    if name in PROFILES:
-        cfg.update(PROFILES[name]["cfg"])
+    cfg["whitelist"] = []
+    if name == "custom":
+        cu = clean_custom(custom)
+        cfg.update(custom_p(cu)["cfg"])
+        B.save_cfg(cfg)
+        B.kv_set(PKEY, {"profile": "custom", "custom": cu, "t": B.now_iso()})
+        PROFILES_LABEL = custom_p(cu)["label"]
     else:
-        cfg.update(CLASSIC)
-    B.save_cfg(cfg)
-    B.kv_set(PKEY, {"profile": name if name in PROFILES else "off", "t": B.now_iso()})
+        if name in PROFILES:
+            cfg.update(PROFILES[name]["cfg"])
+        else:
+            cfg.update(CLASSIC)
+        B.save_cfg(cfg)
+        B.kv_set(PKEY, {"profile": name if name in PROFILES else "off", "t": B.now_iso()})
+        PROFILES_LABEL = PROFILES[name]["label"] if name in PROFILES else "Clássico"
     m = X.bload(fresh=True)
-    m["mode"] = "filtro" if name in PROFILES else "cacador"
+    m["mode"] = "filtro" if (name in PROFILES or name == "custom") else "cacador"
     m["thr_user"] = False
-    X.think(m, "sistema", "Estilo alterado para %s. Vou retreinar com o histórico desse tempo gráfico." % (PROFILES[name]["label"] if name in PROFILES else "Clássico"))
+    X.think(m, "sistema", "Estilo alterado para %s. Vou retreinar com o histórico desse tempo gráfico." % PROFILES_LABEL)
     X.bsave(m)
     threading.Thread(target=X.train_job, daemon=True).start()
-    X.tg_send("🎛 Estilo do robô alterado: <b>%s</b>" % (PROFILES[name]["label"] if name in PROFILES else "Clássico"), kind="alerts")
+    X.tg_send("🎛 Estilo do robô alterado: <b>%s</b>" % PROFILES_LABEL, kind="alerts")
 
 
 def install(app):
-    _ORIG.update(scan=B.Bot.scan, manage=B.Bot.manage_positions, universe=B.universe_rows, candidates=X.candidates)
+    _ORIG.update(enter=B.Bot.enter, scan=B.Bot.scan, manage=B.Bot.manage_positions, universe=B.universe_rows, candidates=X.candidates)
     B.analyze_any = _analyze
+    B.Bot.enter = _enter
     B.Bot.scan, B.Bot.manage_positions, B.universe_rows, X.candidates = _scan, _manage, _universe, _cands
     base = os.path.dirname(os.path.abspath(__file__))
     old_page = app.view_functions["dashboard"]
@@ -203,19 +300,31 @@ def install(app):
         if p and (REG["t"] is None or time.time() - REG.get("_ts", 0) > 300):
             REG["_ts"] = time.time()
             threading.Thread(target=refresh, daemon=True).start()
-        return jsonify({"profile": n, "label": p["label"] if p else "Clássico", "regime": {k: v for k, v in REG.items() if k != "_ts"},
+        cu = clean_custom((B.kv_get(PKEY) or {}).get("custom")) if n == "custom" else None
+        return jsonify({"custom": cu, "profile": n, "label": p["label"] if p else "Clássico", "regime": {k: v for k, v in REG.items() if k != "_ts"},
                         "tstop": p["tstop"] if p else None, "mode": B.load_cfg()["mode"]})
 
     @app.post("/api/profile")
     @B.admin_only
     def api_profile_set():
         name = (request.get_json(silent=True) or {}).get("profile")
-        if name not in ("pro", "scalp", "classico"):
+        if name not in ("pro", "scalp", "classico", "custom"):
             return jsonify({"error": "Estilo inválido."}), 400
-        if name == "scalp" and B.load_cfg()["mode"] == "live":
+        body = request.get_json(silent=True) or {}
+        live = B.load_cfg()["mode"] == "live"
+        if name == "scalp" and live:
             return jsonify({"error": "O Scalp é experimental e não superou as taxas nos testes: só em Simulação ou Testnet."}), 400
-        apply_profile(name)
+        if name == "custom" and live and clean_custom(body.get("custom"))["tfm"] <= 5:
+            return jsonify({"error": "Tempos de 5 minutos ou menos (scalp) só em Simulação ou Testnet: as taxas comem o lucro."}), 400
+        apply_profile(name, body.get("custom"))
         return jsonify({"ok": True, "message": "Estilo aplicado. O cérebro está retreinando."})
+
+    @app.get("/api/coins")
+    def api_coins():
+        if time.time() - COINS["t"] > 300:
+            COINS["t"] = time.time()
+            threading.Thread(target=refresh_coins, daemon=True).start()
+        return jsonify({"rows": COINS["rows"]})
 
     def boot():
         time.sleep(8)
@@ -232,23 +341,66 @@ def install(app):
 (function(){
 var main=document.querySelector('main');if(!main)return;
 var st=document.createElement('style');
-st.textContent='.pf{display:grid;grid-template-columns:repeat(3,1fr);gap:12px}@media(max-width:800px){.pf{grid-template-columns:1fr}}.pfo{padding:14px 16px;border:1px solid var(--ln);border-radius:14px;background:rgba(0,0,0,.18);cursor:pointer;transition:.15s}.pfo:hover{border-color:var(--cy)}.pfo.a{border-color:var(--gr);background:rgba(53,240,161,.07)}.pfo b{font:700 16px var(--f)}.pfo p{margin:6px 0 0;font-size:12.5px;color:var(--mu)}.pfo .tg{display:inline-block;margin-left:8px;font:600 10px var(--m);letter-spacing:.1em;padding:2px 8px;border-radius:99px;border:1px solid var(--ln);color:var(--mu)}.pfo .tg.g{color:var(--gr);border-color:rgba(53,240,161,.5)}.pfo .tg.w{color:var(--am);border-color:rgba(246,196,83,.5)}';
+st.textContent='.pf{display:grid;grid-template-columns:repeat(auto-fit,minmax(230px,1fr));gap:12px}.pfo{padding:14px 16px;border:1px solid var(--ln);border-radius:14px;background:rgba(0,0,0,.18);cursor:pointer;transition:.15s}.pfo:hover{border-color:var(--cy)}.pfo.a{border-color:var(--gr);background:rgba(53,240,161,.07)}.pfo b{font:700 16px var(--f)}.pfo p{margin:6px 0 0;font-size:12.5px;color:var(--mu)}.pfo .tg{display:inline-block;margin-left:8px;font:600 10px var(--m);letter-spacing:.1em;padding:2px 8px;border-radius:99px;border:1px solid var(--ln);color:var(--mu)}.pfo .tg.g{color:var(--gr);border-color:rgba(53,240,161,.5)}.pfo .tg.w{color:var(--am);border-color:rgba(246,196,83,.5)}'+'.cz{margin-top:14px;padding:16px;border:1px solid var(--ln);border-radius:14px;background:rgba(0,0,0,.18);display:none}.cz.o{display:block}.cz h4{margin:0 0 10px;font:700 14px var(--f)}.cg{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:12px;margin-bottom:12px}.cz label{display:block;font-size:12px;color:var(--mu)}.cz input[type=number],.cz select,.cz input[type=text]{width:100%;margin-top:4px;padding:8px 10px;border-radius:10px;border:1px solid var(--ln);background:rgba(0,0,0,.3);color:inherit;font:600 14px var(--m)}.sty{display:flex;gap:8px;flex-wrap:wrap;margin-bottom:12px}.sty button{flex:1;min-width:110px;padding:10px;border-radius:12px;border:1px solid var(--ln);background:transparent;color:inherit;cursor:pointer;font:700 13px var(--f)}.sty button.a{border-color:var(--gr);background:rgba(53,240,161,.1)}.cl{display:flex;flex-wrap:wrap;gap:6px;max-height:190px;overflow:auto;padding:8px;border:1px solid var(--ln);border-radius:10px;margin:6px 0 12px}.cl span{padding:4px 9px;border-radius:99px;border:1px solid var(--ln);font:600 11px var(--m);cursor:pointer;user-select:none}.cl span.a{border-color:var(--gr);color:var(--gr);background:rgba(53,240,161,.1)}.cn{font-size:12px;color:var(--mu);margin:2px 0 10px}.cb{padding:11px 18px;border-radius:12px;border:1px solid var(--gr);background:rgba(53,240,161,.12);color:inherit;font:700 14px var(--f);cursor:pointer}';
 document.head.appendChild(st);
 var sec=document.createElement('section');sec.className='card c12';
-sec.innerHTML='<div class="lb"><span>Estilo do robô</span><span id="pfReg" class="chip">medindo mercado…</span></div><div class="pf" id="pfBox"></div>';
+sec.innerHTML='<div class="lb"><span>Estilo do robô</span><span id="pfReg" class="chip">medindo mercado…</span></div><div class="pf" id="pfBox"></div><div class="cz" id="cz"></div>';
 main.insertBefore(sec,main.firstChild);
 var OPTS=[
  {k:'pro',t:'Profissional · 1h',tag:'<span class="tg g">VALIDADO</span>',d:'Compra o recuo dentro de tendência de alta, só com o BTC forte, em moedas líquidas. Stop 2×ATR, alvo 4×ATR (1:2), saída por tempo. Em 125 dias de dados: cerca de +0,3% por trade depois das taxas, fator de lucro 1,2.'},
  {k:'scalp',t:'Scalp · 5m',tag:'<span class="tg w">EXPERIMENTAL</span>',d:'Entradas rápidas por rompimento com volume. Nos testes as taxas consumiram o ganho: use só em simulação para comparar. Bloqueado com dinheiro real.'},
- {k:'classico',t:'Clássico · 15m',tag:'',d:'Estratégia original de 15 minutos com as 100 maiores moedas. Mais entradas, sem filtros de mercado.'}];
-var cur=null;
-function draw(){document.getElementById('pfBox').innerHTML=OPTS.map(function(o){return '<div class="pfo'+((cur==='off'?'classico':cur)===o.k?' a':'')+'" data-k="'+o.k+'"><b>'+o.t+'</b>'+o.tag+((cur==='off'?'classico':cur)===o.k?'<span class="tg g">ATIVO</span>':'')+'<p>'+o.d+'</p></div>'}).join('')}
-async function load(){try{var r=await fetch('/api/profile',{cache:'no-store'});var j=await r.json();cur=j.profile;draw();var c=document.getElementById('pfReg');
+ {k:'classico',t:'Clássico · 15m',tag:'',d:'Estratégia original de 15 minutos com as 100 maiores moedas. Mais entradas, sem filtros de mercado.'},
+ {k:'custom',t:'Personalizado',tag:'<span class="tg">VOCÊ ESCOLHE</span>',d:'Escolha as moedas do top 100, quantas ao mesmo tempo, % de lucro e de stop, o tempo gráfico em minutos e o estilo: scalp, day trade ou swing.'}];
+var cur=null,CU=null,coins=[],sel={},DEF={scalp:{tf:5,tp:0.8,sl:0.5,hold:180},day:{tf:15,tp:2,sl:1,hold:720},swing:{tf:240,tp:6,sl:3,hold:4320}};
+var F={style:'day',tf:15,tp:2,sl:1,hold:720,max_open:3,regime:true,all:true};
+function draw(){document.getElementById('pfBox').innerHTML=OPTS.map(function(o){var on=(cur==='off'?'classico':cur)===o.k;return '<div class="pfo'+(on?' a':'')+'" data-k="'+o.k+'"><b>'+o.t+'</b>'+o.tag+(on?'<span class="tg g">ATIVO</span>':'')+'<p>'+o.d+'</p></div>'}).join('')}
+function nv(id){var e=document.getElementById(id);return e?e.value:''}
+function drawForm(){
+ var z=document.getElementById('cz');
+ var sty=[['scalp','Scalp (minutos)'],['day','Day trade (horas)'],['swing','Swing trade (dias)']].map(function(x){return '<button data-st="'+x[0]+'" class="'+(F.style===x[0]?'a':'')+'">'+x[1]+'</button>'}).join('');
+ var tfs=[1,3,5,15,30,60,120,240].map(function(m){return '<option value="'+m+'"'+(F.tf==m?' selected':'')+'>'+m+' min'+(m>=60?' ('+(m/60)+'h)':'')+'</option>'}).join('');
+ var chips=coins.length?coins.map(function(c){return '<span data-c="'+c.base+'" class="'+(sel[c.base]?'a':'')+'">'+c.base+'</span>'}).join(''):'<span>carregando as 100 maiores moedas…</span>';
+ var n=Object.keys(sel).filter(function(k){return sel[k]}).length;
+ z.innerHTML='<h4>Monte o seu robô</h4><div class="sty">'+sty+'</div><div class="cg">'+
+ '<label>Tempo de cada vela<select id="fTf">'+tfs+'</select></label>'+
+ '<label>Moedas ao mesmo tempo<input id="fMo" type="number" min="1" max="20" step="1" value="'+F.max_open+'"></label>'+
+ '<label>Lucro alvo (%)<input id="fTp" type="number" min="0.4" max="50" step="0.1" value="'+F.tp+'"></label>'+
+ '<label>Stop de perda (%)<input id="fSl" type="number" min="0.2" max="25" step="0.1" value="'+F.sl+'"></label>'+
+ '<label>Tempo máximo na posição (min)<input id="fHo" type="number" min="5" max="20160" step="5" value="'+F.hold+'"></label></div>'+
+ '<label><input id="fAll" type="checkbox"'+(F.all?' checked':'')+'> Todas as 100 maiores (o robô escolhe as melhores)</label>'+
+ '<div class="cn" id="cn">'+(F.all?'Desmarque para escolher só algumas moedas.':n+' moeda(s) escolhida(s). Toque para marcar ou desmarcar.')+'</div>'+
+ (F.all?'':'<div class="cl" id="cl">'+chips+'</div>')+
+ '<label style="margin:8px 0"><input id="fRg" type="checkbox"'+(F.regime?' checked':'')+'> Só operar quando o BTC está forte (recomendado)</label>'+
+ '<div class="cn" id="cw"></div><button class="cb" id="cgo">Aplicar e retreinar o cérebro</button>';
+ warn();
+}
+function warn(){var e=document.getElementById('cw');if(!e)return;var tp=+F.tp,sl=+F.sl,m=[];
+ if(tp<0.6)m.push('⚠ Lucro menor que 0,6% quase some nas taxas (0,2% ida e volta).');
+ if(tp<sl)m.push('⚠ O alvo é menor que o stop: você precisa acertar mais de '+Math.round(sl/(sl+tp)*100)+'% das vezes para empatar.');
+ else m.push('Para empatar você precisa acertar cerca de '+Math.round((sl+0.2)/(sl+tp)*100)+'% das vezes (já contando as taxas).');
+ if(F.style==='scalp')m.push('⚠ Scalp é experimental e perdeu para as taxas nos meus testes. Só em simulação.');
+ e.innerHTML=m.join('<br>')}
+function readF(){F.tf=+nv('fTf')||F.tf;F.max_open=+nv('fMo')||F.max_open;F.tp=+nv('fTp')||F.tp;F.sl=+nv('fSl')||F.sl;F.hold=+nv('fHo')||F.hold;var a=document.getElementById('fAll');if(a)F.all=a.checked;var r=document.getElementById('fRg');if(r)F.regime=r.checked}
+function loadCoins(){fetch('/api/coins',{cache:'no-store'}).then(function(r){return r.json()}).then(function(j){if(j.rows&&j.rows.length){coins=j.rows;if(document.getElementById('cz').classList.contains('o')&&!F.all)drawForm()}else setTimeout(loadCoins,4000)}).catch(function(){setTimeout(loadCoins,6000)})}
+var cz=document.getElementById('cz');
+cz.onclick=function(e){var b=e.target.closest('[data-st]');
+ if(b){readF();var d=DEF[b.getAttribute('data-st')];F.style=b.getAttribute('data-st');F.tf=d.tf;F.tp=d.tp;F.sl=d.sl;F.hold=d.hold;drawForm();return}
+ var c=e.target.closest('[data-c]');if(c){var k=c.getAttribute('data-c');sel[k]=!sel[k];c.classList.toggle('a',!!sel[k]);var n=Object.keys(sel).filter(function(x){return sel[x]}).length;document.getElementById('cn').textContent=n+' moeda(s) escolhida(s). Toque para marcar ou desmarcar.';return}
+ if(e.target.id==='cgo'){readF();var list=F.all?[]:Object.keys(sel).filter(function(x){return sel[x]});
+  if(!F.all&&!list.length){toast&&toast('Escolha ao menos uma moeda ou marque "Todas".');return}
+  act('/api/profile',{profile:'custom',custom:{style:F.style,tf:F.tf,max_open:F.max_open,tp:F.tp,sl:F.sl,hold:F.hold,regime:F.regime,coins:list}},'Estilo personalizado aplicado. O cérebro está retreinando.').then(load)}};
+cz.oninput=function(e){if(e.target.id==='fAll'){readF();drawForm();return}readF();warn()};
+cz.onchange=function(e){if(e.target.id==='fTf'){readF()}};
+async function load(){try{var r=await fetch('/api/profile',{cache:'no-store'});var j=await r.json();cur=j.profile;if(j.custom&&!load.f){load.f=1;var u=j.custom;F.style=u.style;F.tf=u.tfm;F.tp=u.tp;F.sl=u.sl;F.hold=u.hold;F.max_open=u.max_open;F.regime=u.regime;F.all=!(u.coins&&u.coins.length);(u.coins||[]).forEach(function(k){sel[k]=true})}
+ draw();var c=document.getElementById('pfReg');
  if(j.profile==='off'){c.textContent='sem filtro de mercado';c.className='chip'}
+ else if(j.profile==='custom'&&j.custom&&!j.custom.regime){c.textContent='sem filtro do BTC';c.className='chip'}
  else if(j.regime.ok===true){c.textContent='BTC forte ✔ operando'+(j.regime.btc?' · '+Number(j.regime.btc).toLocaleString('pt-BR'):'');c.className='chip ok'}
  else if(j.regime.ok===false){c.textContent='BTC fraco ✖ só observando';c.className='chip real'}
  else{c.textContent='medindo mercado…';c.className='chip'}}catch(e){}}
-document.getElementById('pfBox').onclick=function(e){var n=e.target.closest('[data-k]');if(!n)return;var k=n.getAttribute('data-k');if(k===cur||(k==='classico'&&cur==='off'))return;
+document.getElementById('pfBox').onclick=function(e){var n=e.target.closest('[data-k]');if(!n)return;var k=n.getAttribute('data-k');
+ if(k==='custom'){var z=document.getElementById('cz');z.classList.toggle('o');if(z.classList.contains('o')){drawForm();loadCoins()}return}
+ if(k===cur||(k==='classico'&&cur==='off'))return;
  if(k==='scalp'&&!confirm('O Scalp é experimental e, nos testes, não superou as taxas. Usar só em simulação. Ativar mesmo assim?'))return;
  act('/api/profile',{profile:k},'Estilo aplicado. O cérebro está retreinando.').then(load)};
 load();setInterval(load,10000);
