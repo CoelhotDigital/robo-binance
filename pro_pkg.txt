@@ -381,7 +381,7 @@ function warn(){var e=document.getElementById('cw');if(!e)return;var tp=+F.tp,sl
  if(F.style==='scalp')m.push('⚠ Scalp é experimental e perdeu para as taxas nos meus testes. Só em simulação.');
  e.innerHTML=m.join('<br>')}
 function readF(){F.tf=+nv('fTf')||F.tf;F.max_open=+nv('fMo')||F.max_open;F.tp=+nv('fTp')||F.tp;F.sl=+nv('fSl')||F.sl;F.hold=+nv('fHo')||F.hold;var a=document.getElementById('fAll');if(a)F.all=a.checked;var r=document.getElementById('fRg');if(r)F.regime=r.checked}
-function loadCoins(){fetch('/api/coins',{cache:'no-store'}).then(function(r){return r.json()}).then(function(j){if(j.rows&&j.rows.length){coins=j.rows;if(document.getElementById('cz').classList.contains('o')&&!F.all)drawForm()}else setTimeout(loadCoins,4000)}).catch(function(){setTimeout(loadCoins,6000)})}
+function loadCoins(){fetch('/api/coins',{cache:'no-store'}).then(function(r){return r.json()}).then(function(j){if(j.rows&&j.rows.length){coins=j.rows;if(document.getElementById('cz').classList.contains('o'))drawForm()}else setTimeout(loadCoins,4000)}).catch(function(){setTimeout(loadCoins,6000)})}
 var cz=document.getElementById('cz');
 cz.onclick=function(e){var b=e.target.closest('[data-st]');
  if(b){readF();var d=DEF[b.getAttribute('data-st')];F.style=b.getAttribute('data-st');F.tf=d.tf;F.tp=d.tp;F.sl=d.sl;F.hold=d.hold;drawForm();return}
