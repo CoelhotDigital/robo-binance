@@ -61,7 +61,11 @@ def clean_custom(cu):
     cu = cu or {}
     style = cu.get("style") if cu.get("style") in STYLE_DEF else "day"
     d = STYLE_DEF[style]
-    tfm = int(_num(cu.get("tf"), 1, 240, d["tf"]))
+    raw = cu.get("tf")
+    if isinstance(raw, str) and raw in TF_MIN:  # já limpo antes ("1h"): não perde a escolha
+        tfm = TF_MIN[raw]
+    else:
+        tfm = int(_num(raw, 1, 240, d["tf"]))
     tf = next((k for k, v in TF_MIN.items() if v == tfm), None)
     if not tf:
         tfm = d["tf"]
