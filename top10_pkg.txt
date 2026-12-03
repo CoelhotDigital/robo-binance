@@ -1,0 +1,278 @@
+"""Top 10 do dia: ranking das moedas mais promissoras para o robô (heurística de mercado, não é previsão)."""
+import threading
+import time
+import traceback
+from datetime import datetime, timedelta, timezone
+
+import numpy as np
+import pandas as pd
+from flask import Response, jsonify, request
+
+import app as B
+import extras as X
+import pro as P
+
+KEY = "tb:top10"
+TZ = timezone(timedelta(hours=-3))
+ST = {"t": 0.0, "busy": False, "data": None}
+
+
+def _frame(rows):
+    df = pd.DataFrame(rows, columns=["ts", "open", "high", "low", "close", "volume"]).astype(float)
+    c = df["close"]
+    e9, e21, e50 = (c.ewm(span=s, adjust=False).mean() for s in (9, 21, 50))
+    d = c.diff()
+    g = d.clip(lower=0).ewm(alpha=1 / 14, adjust=False).mean()
+    l = (-d.clip(upper=0)).ewm(alpha=1 / 14, adjust=False).mean()
+    rsi = 100 - 100 / (1 + g / l.replace(0, 1e-12))
+    pc = c.shift()
+    tr = pd.concat([df["high"] - df["low"], (df["high"] - pc).abs(), (df["low"] - pc).abs()], axis=1).max(axis=1)
+    atr = tr.ewm(alpha=1 / 14, adjust=False).mean()
+    return df, e9, e21, e50, rsi, atr
+
+
+def _clip(x, lo=0.0, hi=1.0):
+    return max(lo, min(hi, x))
+
+
+def score_coin(rows, btc_ret):
+    """Nota de 0 a 100 + motivos. Usa só velas fechadas de 1h."""
+    if len(rows) < 60:
+        return None
+    df, e9, e21, e50, rsi, atr = _frame(rows)
+    i = len(df) - 2
+    c = float(df["close"].iloc[i])
+    if c <= 0 or np.isnan(atr.iloc[i]):
+        return None
+    reasons = []
+    # tendência (30)
+    if e9.iloc[i] > e21.iloc[i] > e50.iloc[i] and c > e21.iloc[i]:
+        trend = 1.0
+        reasons.append("tendência de alta firme")
+    elif e21.iloc[i] > e50.iloc[i] and c > e50.iloc[i]:
+        trend = 0.6
+        reasons.append("tendência de alta")
+    elif c > e50.iloc[i]:
+        trend = 0.3
+    else:
+        trend = 0.0
+        reasons.append("abaixo da média de 50")
+    # zona de entrada: perto da média de 21 (20)
+    dist = (c / float(e21.iloc[i]) - 1) * 100
+    if -0.5 <= dist <= 1.5:
+        zone = 1.0
+        reasons.append("recuo perto da média (boa zona de compra)")
+    elif dist <= 3:
+        zone = 0.5 if dist > 0 else 0.2
+    elif dist > 4:
+        zone = 0.0
+        reasons.append("esticada, longe da média")
+    else:
+        zone = 0.2
+    # RSI (15)
+    r = float(rsi.iloc[i])
+    if 45 <= r <= 62:
+        rs_s = 1.0
+    elif 62 < r <= 70:
+        rs_s = 0.5
+    elif 38 <= r < 45:
+        rs_s = 0.6
+    else:
+        rs_s = 0.0
+        reasons.append("RSI %d fora da zona boa" % r)
+    # força contra o BTC em 24h (15)
+    ret24 = c / float(df["close"].iloc[i - 24]) - 1
+    rel = ret24 - btc_ret
+    strength = _clip(0.5 + rel / 0.06 * 0.5)
+    if ret24 > 0.15:
+        strength *= 0.5
+        reasons.append("já subiu %.0f%% em 24h (cuidado)" % (ret24 * 100))
+    elif rel > 0.01:
+        reasons.append("mais forte que o BTC (%+.1f%%)" % (rel * 100))
+    # volume (10)
+    v = df["volume"]
+    vr = float(v.iloc[i - 5:i + 1].mean() / max(v.iloc[i - 29:i - 5].mean(), 1e-12))
+    vol = _clip((vr - 0.8) / 1.0)
+    if vr >= 1.3:
+        reasons.append("volume %.1f× acima do normal" % vr)
+    # volatilidade operável (10)
+    ap = float(atr.iloc[i] / c)
+    if 0.008 <= ap <= 0.04:
+        vola = 1.0
+    elif 0.005 <= ap < 0.008 or 0.04 < ap <= 0.06:
+        vola = 0.4
+    else:
+        vola = 0.0
+        reasons.append("volatilidade ruim para operar")
+    score = 30 * trend + 20 * zone + 15 * rs_s + 15 * strength + 10 * vol + 10 * vola
+    return {"score": round(score, 1), "price": float(df["close"].iloc[-1]), "chg24": round(ret24 * 100, 2),
+            "rsi": round(r, 1), "vr": round(vr, 2), "atrp": round(ap * 100, 2), "above50": bool(c > e50.iloc[i]),
+            "reasons": reasons[:4]}
+
+
+def refresh():
+    if ST["busy"]:
+        return
+    ST["busy"] = True
+    try:
+        cfg = B.load_cfg()
+        ex = B.build_exchange(B.data_mode(cfg["mode"]), cfg, False)
+        c = dict(cfg)
+        c.update(whitelist=[], blacklist=[], top_n=100)
+        uni = [r for r in P._ORIG["universe"](ex, c) if r["qv"] >= 15e6 and not P._not_crypto(r.get("base") or r["sym"].split("/")[0])]
+        btc = ex.fetch_ohlcv("BTC/USDT", "1h", limit=120)
+        bdf = pd.Series([x[4] for x in btc], dtype=float)
+        btc_ret = float(bdf.iloc[-2] / bdf.iloc[-26] - 1)
+        out = []
+        for r in uni:
+            try:
+                s = score_coin(ex.fetch_ohlcv(r["sym"], "1h", limit=120), btc_ret)
+            except Exception:
+                continue
+            if s:
+                s.update(sym=r["sym"], base=r.get("base") or r["sym"].split("/")[0])
+                out.append(s)
+        if not out:
+            raise RuntimeError("sem dados")
+        out.sort(key=lambda x: x["score"], reverse=True)
+        breadth = round(100 * sum(1 for x in out if x["above50"]) / len(out))
+        e50 = bdf.ewm(span=50, adjust=False).mean()
+        btc_ok = bool(bdf.iloc[-2] > e50.iloc[-2])
+        label = "favorável" if breadth >= 60 and btc_ok else ("fraco" if breadth < 35 or not btc_ok else "neutro")
+        note = {"favorável": "Mercado com muitas moedas em alta: bom dia para o robô operar.",
+                "neutro": "Mercado misto: o robô deve operar pouco e só as melhores.",
+                "fraco": "Mercado fraco: poucas moedas em alta. As 10 abaixo são as menos fracas; o robô tende a ficar parado, e isso protege seu capital."}[label]
+        ST["data"] = {"t": datetime.now(TZ).isoformat(timespec="seconds"), "analisadas": len(out), "breadth": breadth,
+                      "btc_ok": btc_ok, "btc_chg24": round(btc_ret * 100, 2), "label": label, "note": note, "rows": out[:10]}
+        ST["t"] = time.time()
+    except Exception:
+        traceback.print_exc()
+        ST["t"] = time.time() - 1500  # tenta de novo em ~5 min
+    finally:
+        ST["busy"] = False
+
+
+def _auto():
+    try:
+        return B.kv_get(KEY + ":auto") or {}
+    except Exception:
+        return {}
+
+
+def set_coins(coins):
+    """Aplica as moedas no robô. Se já está no modo Personalizado só troca a lista; senão monta um perfil 1h parecido com o Profissional."""
+    d = B.kv_get(P.PKEY) or {}
+    if d.get("profile") == "custom":
+        cu = P.clean_custom(dict(d.get("custom") or {}, coins=coins))
+        cfg = B.load_cfg()
+        cfg["whitelist"] = cu["coins"]
+        B.save_cfg(cfg)
+        B.kv_set(P.PKEY, {"profile": "custom", "custom": cu, "t": B.now_iso()})
+    else:
+        P.apply_profile("custom", {"style": "day", "tf": 60, "tp": 4, "sl": 2, "hold": 960, "max_open": 3, "regime": True, "coins": coins})
+
+
+def _daily():
+    time.sleep(40)
+    while True:
+        try:
+            a = _auto()
+            today = datetime.now(TZ).strftime("%Y-%m-%d")
+            if a.get("on") and a.get("last") != today and datetime.now(TZ).hour >= 0 and B.load_cfg()["mode"] != "live":
+                ST["t"] = 0
+                refresh()
+                if ST["data"] and ST["data"]["rows"]:
+                    coins = [r["base"] for r in ST["data"]["rows"]]
+                    set_coins(coins)
+                    B.kv_set(KEY + ":auto", {"on": True, "last": today, "coins": coins})
+                    X.tg_send("🏆 <b>Top 10 do dia</b> (%s)\n%s\n%s" % (ST["data"]["label"], ", ".join(coins), ST["data"]["note"]), kind="alerts")
+        except Exception:
+            traceback.print_exc()
+        time.sleep(600)
+
+
+def install(app):
+    base = P.os.path.dirname(P.os.path.abspath(__file__))
+    old_page = app.view_functions["dashboard"]
+
+    def page():
+        r = old_page()
+        try:
+            with open(P.os.path.join(base, "top10_ui.js"), encoding="utf-8") as fh:
+                js = fh.read()
+            html = r.get_data(as_text=True).replace("</body>", "<script>\n" + js + "\n</script>\n</body>")
+            return Response(html, mimetype="text/html")
+        except Exception:
+            return r
+
+    app.view_functions["home"] = page
+    app.view_functions["dashboard"] = page
+
+    @app.get("/api/top10")
+    def api_top10():
+        force = request.args.get("force") == "1"
+        if (force and time.time() - ST["t"] > 120 or time.time() - ST["t"] > 1800) and not ST["busy"]:
+            threading.Thread(target=refresh, daemon=True).start()
+        d = B.kv_get(P.PKEY) or {}
+        cur = (d.get("custom") or {}).get("coins", []) if d.get("profile") == "custom" else []
+        a = _auto()
+        return jsonify({"data": ST["data"], "busy": ST["busy"], "auto": bool(a.get("on")), "auto_last": a.get("last"),
+                        "current": cur, "mode": B.load_cfg()["mode"]})
+
+    @app.post("/api/top10/apply")
+    @B.admin_only
+    def api_top10_apply():
+        body = request.get_json(silent=True) or {}
+        coins = [str(x).upper() for x in (body.get("coins") or [])]
+        if not coins and ST["data"]:
+            coins = [r["base"] for r in ST["data"]["rows"]]
+        coins = [x for x in coins if x.isalnum() and len(x) <= 15][:10]
+        if not coins:
+            return jsonify({"error": "O ranking ainda não está pronto. Aguarde alguns segundos."}), 400
+        d = B.kv_get(P.PKEY) or {}
+        tfm = P.clean_custom(d.get("custom"))["tfm"] if d.get("profile") == "custom" else 60
+        if B.load_cfg()["mode"] == "live" and tfm <= 5:
+            return jsonify({"error": "Tempos de 5 minutos ou menos só em Simulação ou Testnet."}), 400
+        set_coins(coins)
+        return jsonify({"ok": True, "message": "Pronto: o robô vai operar só estas %d moedas: %s." % (len(coins), ", ".join(coins))})
+
+    @app.post("/api/top10/auto")
+    @B.admin_only
+    def api_top10_auto():
+        on = bool((request.get_json(silent=True) or {}).get("on"))
+        if on and B.load_cfg()["mode"] == "live":
+            return jsonify({"error": "A atualização automática só funciona em Simulação ou Testnet. Com dinheiro real, aplique você mesmo."}), 400
+        B.kv_set(KEY + ":auto", {"on": on, "last": None})
+        return jsonify({"ok": True, "message": "Atualização diária %s." % ("ligada: todo dia o robô troca para as 10 melhores" if on else "desligada")})
+
+    threading.Thread(target=_daily, daemon=True).start()
+    return app
+
+#@@@SPLIT@@@
+(function(){
+var anchor=document.getElementById('pfBox');var host=anchor?anchor.closest('section'):null;var main=document.querySelector('main');if(!main)return;
+var st=document.createElement('style');
+st.textContent='.tt .rw{display:grid;grid-template-columns:28px 64px 1fr 84px;gap:10px;align-items:center;padding:10px 4px;border-bottom:1px solid var(--ln)}.tt .rw:last-child{border:0}.tt .rk{font:700 13px var(--m);color:var(--mu)}.tt .nm{font:700 15px var(--f)}.tt .br{height:6px;border-radius:99px;background:rgba(255,255,255,.07);overflow:hidden;margin-bottom:5px}.tt .br i{display:block;height:100%;border-radius:99px;background:linear-gradient(90deg,var(--cy),var(--gr))}.tt .rs{font-size:11.5px;color:var(--mu)}.tt .pc{text-align:right;font:600 12px var(--m)}.tt .up{color:var(--gr)}.tt .dn{color:#ff6b7d}.tt .ac{display:flex;gap:10px;flex-wrap:wrap;align-items:center;margin-top:14px}.tt .nt{font-size:12.5px;color:var(--mu);margin:2px 0 10px}.tt .ub{padding:11px 18px;border-radius:12px;border:1px solid var(--gr);background:rgba(53,240,161,.12);color:inherit;font:700 14px var(--f);cursor:pointer}.tt .ub.s{border-color:var(--ln);background:transparent;font-weight:600}.tt label{font-size:12.5px;color:var(--mu)}@media(max-width:600px){.tt .rw{grid-template-columns:24px 54px 1fr}.tt .pc{display:none}}';
+document.head.appendChild(st);
+var sec=document.createElement('section');sec.className='card c12 tt';
+sec.innerHTML='<div class="lb"><span>Top 10 do dia</span><span id="ttChip" class="chip">analisando…</span></div><div class="nt" id="ttNote">Analisando as 100 maiores moedas (tendência, recuo, RSI, força contra o BTC, volume e volatilidade). Leva uns 20 segundos.</div><div id="ttList"></div><div class="ac"><button class="ub" id="ttUse">Usar estas 10 no robô</button><button class="ub s" id="ttRef">Atualizar agora</button><label><input type="checkbox" id="ttAuto"> Trocar sozinho todo dia (só simulação/testnet)</label></div><div class="nt" id="ttFoot" style="margin-top:10px"></div>';
+if(host&&host.parentNode)host.parentNode.insertBefore(sec,host.nextSibling);else main.insertBefore(sec,main.firstChild);
+var D=null,cur=[];
+function fmtP(x){x=Number(x);return x>=100?x.toLocaleString('pt-BR',{maximumFractionDigits:2}):x>=1?x.toLocaleString('pt-BR',{maximumFractionDigits:4}):x.toPrecision(3)}
+function draw(j){
+ var d=j.data;D=d;cur=j.current||[];var chip=document.getElementById('ttChip');
+ document.getElementById('ttAuto').checked=!!j.auto;
+ if(!d){chip.textContent=j.busy?'analisando…':'aguardando';chip.className='chip';return}
+ chip.textContent='mercado '+d.label+' · '+d.breadth+'% em alta';chip.className='chip '+(d.label==='favorável'?'ok':d.label==='fraco'?'real':'');
+ document.getElementById('ttNote').textContent=d.note+' BTC '+(d.btc_chg24>=0?'+':'')+d.btc_chg24+'% em 24h.';
+ document.getElementById('ttList').innerHTML=d.rows.map(function(r,i){var on=cur.indexOf(r.base)>=0;
+  return '<div class="rw"><span class="rk">'+(i+1)+'</span><span class="nm">'+r.base+(on?' <span class="tg g" style="font-size:9px;padding:1px 6px;border:1px solid;border-radius:99px;margin-left:4px">NO ROBÔ</span>':'')+'</span><div><div class="br"><i style="width:'+Math.max(4,r.score)+'%"></i></div><div class="rs">nota '+r.score+' · '+(r.reasons.join(' · ')||'sem destaque')+'</div></div><span class="pc">'+fmtP(r.price)+'<br><span class="'+(r.chg24>=0?'up':'dn')+'">'+(r.chg24>=0?'+':'')+r.chg24+'% 24h</span></span></div>'}).join('');
+ var t=d.t?new Date(d.t):null;
+ document.getElementById('ttFoot').textContent='Ranking calculado com velas de 1h de '+d.analisadas+' moedas'+(t?' às '+t.toLocaleTimeString('pt-BR',{hour:'2-digit',minute:'2-digit'}):'')+'. É uma análise de tendência, não uma previsão: não garante lucro.'+(j.mode==='live'?' Modo real: a troca automática fica desligada.':'');
+}
+function load(){fetch('/api/top10',{cache:'no-store'}).then(function(r){return r.json()}).then(draw).catch(function(){})}
+document.getElementById('ttUse').onclick=function(){if(!D){return}act('/api/top10/apply',{coins:D.rows.map(function(r){return r.base})},'Moedas aplicadas no robô.').then(load)};
+document.getElementById('ttRef').onclick=function(){fetch('/api/top10?force=1',{cache:'no-store'});document.getElementById('ttChip').textContent='analisando…';setTimeout(load,6000)};
+document.getElementById('ttAuto').onchange=function(e){var on=e.target.checked;act('/api/top10/auto',{on:on},on?'Troca diária ligada.':'Troca diária desligada.').then(load)};
+load();setInterval(load,15000);
+})();
